@@ -53,5 +53,6 @@ int commanderGetActivePriority(void);
 void commanderRelaxPriority(void);
 
 void commanderGetSetpoint(setpoint_t *setpoint, const state_t *state);
+void commanderBlock(bool doBlock);
 
 #endif /* COMMANDER_H_ */

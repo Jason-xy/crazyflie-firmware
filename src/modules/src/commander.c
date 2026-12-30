@@ -47,6 +47,7 @@ const static int priorityDisable = COMMANDER_PRIORITY_DISABLE;
 
 static uint32_t lastUpdate;
 static bool enableHighLevel = false;
+static volatile bool setpointsBlocked = true;
 
 static QueueHandle_t setpointQueue;
 STATIC_MEM_QUEUE_ALLOC(setpointQueue, 1, sizeof(setpoint_t));
@@ -67,8 +68,20 @@ void commanderInit(void)
   crtpCommanderInit();
   crtpCommanderHighLevelInit();
   lastUpdate = xTaskGetTickCount();
+  setpointsBlocked = true;
 
   isInit = true;
+}
+
+void commanderBlock(bool doBlock)
+{
+  if (doBlock) {
+    setpointsBlocked = true;
+    xQueueOverwrite(setpointQueue, &nullSetpoint);
+  } else if (setpointsBlocked) {
+    xQueueOverwrite(setpointQueue, &nullSetpoint);
+    setpointsBlocked = false;
+  }
 }
 
 void commanderSetSetpoint(setpoint_t *setpoint, int priority)
@@ -79,13 +92,15 @@ void commanderSetSetpoint(setpoint_t *setpoint, int priority)
   ASSERT(peekResult == pdTRUE);
 
   if (priority >= currentPriority) {
-    setpoint->timestamp = xTaskGetTickCount();
-    // This is a potential race but without effect on functionality
-    xQueueOverwrite(setpointQueue, setpoint);
     xQueueOverwrite(priorityQueue, &priority);
     if (priority > COMMANDER_PRIORITY_HIGHLEVEL) {
       // Stop the high-level planner so it will forget its current state
       crtpCommanderHighLevelStop();
+    }
+    if (!setpointsBlocked) {
+      setpoint->timestamp = xTaskGetTickCount();
+      // This is a potential race but without effect on functionality
+      xQueueOverwrite(setpointQueue, setpoint);
     }
   }
 }
@@ -100,7 +115,9 @@ void commanderRelaxPriority()
 void commanderGetSetpoint(setpoint_t *setpoint, const state_t *state)
 {
   xQueuePeek(setpointQueue, setpoint, 0);
-  lastUpdate = setpoint->timestamp;
+  if (setpoint->timestamp != 0) {
+    lastUpdate = setpoint->timestamp;
+  }
 
   // This copying is not strictly necessary because stabilizer.c already keeps
   // a static state_t containing the most recent state estimate. However, it is

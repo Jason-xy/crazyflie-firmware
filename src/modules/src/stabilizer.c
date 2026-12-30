@@ -418,6 +418,7 @@ static void stabilizerTask(void* param)
       // Critical for safety, be careful if you modify this code!
       const bool canFly = supervisorCanFly();
       crtpCommanderBlock(!canFly);
+      commanderBlock(!canFly);
 
       if (canFly && crtpCommanderHighLevelGetSetpoint(&tempSetpoint, &state, stabilizerStep)) {
         commanderSetSetpoint(&tempSetpoint, COMMANDER_PRIORITY_HIGHLEVEL);
