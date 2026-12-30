@@ -58,6 +58,10 @@
 #define UART_TX_QUEUE_LENGTH 4
 #define UART_RX_QUEUE_LENGTH 4
 
+#define CPX_UART_RX_FRAME_TIMEOUT_MS 20
+#define CPX_UART_RX_DRAIN_SILENCE_MS 5
+#define CPX_UART_TX_CTS_TIMEOUT_MS   200
+
 static xQueueHandle uartTxQueue;
 static xQueueHandle uartRxQueue;
 
@@ -84,10 +88,18 @@ typedef struct {
     uint8_t crcPlaceHolder; // Not actual position. CRC is added after the last byte of payload
 } __attribute__((packed)) uart_transport_packet_t;
 
+_Static_assert(sizeof(uart_transport_packet_t) == UART_HEADER_LENGTH + CPX_UART_TRANSPORT_MTU + UART_CRC_LENGTH,
+               "uart_transport_packet_t must be packed as header + MTU + CRC");
+
 // Used when sending/receiving data on the UART
 static uart_transport_packet_t uartTxp;
 static CPXPacket_t cpxTxp;
 static uart_transport_packet_t uartRxp;
+
+static uint16_t cpxRxCrcErr = 0;
+static uint16_t cpxRxLenErr = 0;
+static uint16_t cpxRxTout = 0;
+static uint16_t cpxTxCtsTout = 0;
 
 static EventGroupHandle_t evGroup;
 /* Used to signal when ESP has said clear-to-send */
@@ -135,6 +147,26 @@ static void assemblePacket(const CPXPacket_t *packet, uart_transport_packet_t * 
   txp->payload[txp->payloadLength] = calcCrc(txp);
 }
 
+static void drainRxUntilSilence(const uint32_t totalTimeoutMs, const uint32_t silenceMs)
+{
+  const TickType_t startTick = xTaskGetTickCount();
+  const TickType_t totalTicks = M2T(totalTimeoutMs);
+  const TickType_t silenceTicks = M2T(silenceMs);
+  uint8_t discard;
+
+  while (shutdownTransport == false) {
+    TickType_t elapsed = xTaskGetTickCount() - startTick;
+    if (elapsed >= totalTicks) {
+      break;
+    }
+    TickType_t rem = totalTicks - elapsed;
+    TickType_t waitTicks = (rem < silenceTicks) ? rem : silenceTicks;
+    if (uart2GetDataWithTimeout(1, &discard, waitTicks) < 1) {
+      break;
+    }
+  }
+}
+
 static void CPX_UART_RX(void *param)
 {
   systemWaitStart();
@@ -148,26 +180,54 @@ static void CPX_UART_RX(void *param)
       uart2GetDataWithTimeout(1, &uartRxp.start, M2T(200));
     } while (uartRxp.start != 0xFF && shutdownTransport == false);
 
-    if (uartRxp.start == 0xFF) {
-      uart2GetData(1, &uartRxp.payloadLength);
-
-      if (uartRxp.payloadLength == 0)
-      {
-        xEventGroupSetBits(evGroup, ESP_CTS_EVENT);
-      }
-      else
-      {
-        uart2GetData(uartRxp.payloadLength, (uint8_t*) &uartRxp.payload);
-
-        uint8_t crc;
-        uart2GetData(1, &crc);
-        ASSERT(crc == calcCrc(&uartRxp));
-        if (cpxCheckVersion(uartRxp.routablePayload.route.version)) {
-          xQueueSend(uartRxQueue, &uartRxp, portMAX_DELAY);
-        }
-        xEventGroupSetBits(evGroup, ESP_CTR_EVENT);
-      }
+    if (shutdownTransport) {
+      break;
     }
+
+    const TickType_t frameStart = xTaskGetTickCount();
+    const TickType_t frameBudget = M2T(CPX_UART_RX_FRAME_TIMEOUT_MS);
+
+    if (uart2GetDataWithTimeout(1, &uartRxp.payloadLength, frameBudget) < 1) {
+      cpxRxTout++;
+      xEventGroupSetBits(evGroup, ESP_CTR_EVENT);
+      continue;
+    }
+
+    if (uartRxp.payloadLength == 0) {
+      xEventGroupSetBits(evGroup, ESP_CTS_EVENT);
+      continue;
+    }
+
+    if (uartRxp.payloadLength < CPX_ROUTING_PACKED_SIZE ||
+        uartRxp.payloadLength > CPX_UART_TRANSPORT_MTU) {
+      cpxRxLenErr++;
+      drainRxUntilSilence(CPX_UART_RX_FRAME_TIMEOUT_MS, CPX_UART_RX_DRAIN_SILENCE_MS);
+      xEventGroupSetBits(evGroup, ESP_CTR_EVENT);
+      continue;
+    }
+
+    TickType_t elapsed = xTaskGetTickCount() - frameStart;
+    TickType_t remTicks = (elapsed < frameBudget) ? (frameBudget - elapsed) : 0;
+    const size_t expectedBytes = (size_t)uartRxp.payloadLength + UART_CRC_LENGTH;
+    uint8_t *rxRaw = (uint8_t *)&uartRxp;
+
+    if (uart2GetDataWithTimeout(expectedBytes, rxRaw + UART_HEADER_LENGTH, remTicks) < (int)expectedBytes) {
+      cpxRxTout++;
+      xEventGroupSetBits(evGroup, ESP_CTR_EVENT);
+      continue;
+    }
+
+    const uint8_t crc = rxRaw[UART_HEADER_LENGTH + uartRxp.payloadLength];
+    if (crc != calcCrc(&uartRxp)) {
+      cpxRxCrcErr++;
+      xEventGroupSetBits(evGroup, ESP_CTR_EVENT);
+      continue;
+    }
+
+    if (cpxCheckVersion(uartRxp.routablePayload.route.version)) {
+      xQueueSend(uartRxQueue, &uartRxp, portMAX_DELAY);
+    }
+    xEventGroupSetBits(evGroup, ESP_CTR_EVENT);
   }
 
   xEventGroupSetBits(evGroup, RX_DEINIT_EVENT);
@@ -214,23 +274,45 @@ static void CPX_UART_TX(void *param)
 
     if (uxQueueMessagesWaiting(uartTxQueue) > 0)
     {
-      // Dequeue and wait for either CTS or CTR
+      // Dequeue and wait for CTS within a single 200 ms deadline (reverse CTR does not reset deadline)
       xQueueReceive(uartTxQueue, &cpxTxp, 0);
       uartTxp.start = 0xFF;
       assemblePacket(&cpxTxp, &uartTxp);
-      do
-      {
+
+      const TickType_t startTick = xTaskGetTickCount();
+      const TickType_t deadlineTicks = M2T(CPX_UART_TX_CTS_TIMEOUT_MS);
+
+      while (shutdownTransport == false) {
+        TickType_t elapsed = xTaskGetTickCount() - startTick;
+        if (elapsed >= deadlineTicks) {
+          cpxTxCtsTout++;
+          break;
+        }
         evBits = xEventGroupWaitBits(evGroup,
-                                     ESP_CTR_EVENT | ESP_CTS_EVENT,
-                                     pdTRUE,  // Clear bits before returning
+                                     ESP_CTR_EVENT | ESP_CTS_EVENT | DEINIT_EVENT,
+                                     pdFALSE, // Do not blindly clear bits on exit
                                      pdFALSE, // Wait for any bit
-                                     portMAX_DELAY);
-        if ((evBits & ESP_CTR_EVENT) == ESP_CTR_EVENT)
-        {
+                                     deadlineTicks - elapsed);
+        if ((evBits & ESP_CTR_EVENT) == ESP_CTR_EVENT) {
+          xEventGroupClearBits(evGroup, ESP_CTR_EVENT);
           uart2SendData(sizeof(ctr), (uint8_t *)&ctr);
         }
-      } while ((evBits & ESP_CTS_EVENT) != ESP_CTS_EVENT);
-      uart2SendData((uint32_t) uartTxp.payloadLength + UART_META_LENGTH, (uint8_t *)&uartTxp);
+        if ((evBits & DEINIT_EVENT) == DEINIT_EVENT || shutdownTransport) {
+          xEventGroupClearBits(evGroup, DEINIT_EVENT);
+          break;
+        }
+        elapsed = xTaskGetTickCount() - startTick;
+        if (elapsed >= deadlineTicks) {
+          // Drop stale frame on timeout; preserve any concurrent ESP_CTS_EVENT for next frame
+          cpxTxCtsTout++;
+          break;
+        }
+        if ((evBits & ESP_CTS_EVENT) == ESP_CTS_EVENT) {
+          xEventGroupClearBits(evGroup, ESP_CTS_EVENT);
+          uart2SendData((uint32_t) uartTxp.payloadLength + UART_META_LENGTH, (uint8_t *)&uartTxp);
+          break;
+        }
+      }
     }
   }
 
@@ -296,3 +378,10 @@ void cpxUARTTransportDeinit() {
                       pdTRUE, // Wait for all bits
                       portMAX_DELAY);
 }
+
+LOG_GROUP_START(cpx)
+LOG_ADD(LOG_UINT16, rxCrcErr, &cpxRxCrcErr)
+LOG_ADD(LOG_UINT16, rxLenErr, &cpxRxLenErr)
+LOG_ADD(LOG_UINT16, rxTout, &cpxRxTout)
+LOG_ADD(LOG_UINT16, txCtsTout, &cpxTxCtsTout)
+LOG_GROUP_STOP(cpx)
