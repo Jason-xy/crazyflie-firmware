@@ -100,7 +100,11 @@
 #define AI_DECK_TASK_PRI          1
 #define UART2_TASK_PRI            3
 #define CRTP_SRV_TASK_PRI         0
+#ifdef CONFIG_SYSID_BSYNC
 #define PLATFORM_SRV_TASK_PRI     2
+#else
+#define PLATFORM_SRV_TASK_PRI     0
+#endif
 #define COLORLED_TASK_PRIO        1
 #define WORKER_TASK_PRI           1
 #define SUPERVISOR_TASK_PRI       1

@@ -29,6 +29,7 @@
 #include "queue.h"
 #include "task.h"
 
+#include "controller.h"
 #include "crtp.h"
 #include "log.h"
 #include "motors.h"
@@ -54,6 +55,7 @@
 #define SYSID_PI_F                  3.14159265358979323846f
 
 typedef struct {
+  uint32_t seq;
   uint8_t size;
   uint8_t data[CRTP_MAX_DATA_SIZE];
 } sysid_cmd_item_t;
@@ -77,10 +79,10 @@ typedef struct {
 
 static struct {
   bool isInit, streamEnabled, muteYawKdStream;
-  bool exciterActive, exciterMuteYawKd, appliedYawKdMuted;
+  bool exciterActive, exciterMuteYawKd, appliedYawKdMuted, pendingNormalFinish;
   bool softAborted, txDropPrev, prevConnected, prevArmed, doubletWaitAlign;
-  uint8_t streamAxisMonitor, activeSegId, lastSegId, activeAxis, waveType, numTones, loadedLoadId;
-  uint32_t loadedMask, totalTicks, rampTicks, pulseTicks, tickIdx, lastHbTick, txDropCnt;
+  uint8_t streamAxisMonitor, lastSegId, activeAxis, waveType, numTones, loadedLoadId;
+  uint32_t loadedMask, totalTicks, rampTicks, tickIdx, lastHbTick, txDropCnt;
   uint16_t gyroConsecTicks, satConsecTicks;
   float ampCap;
   sysid_tone_cfg_t tones[SYSID_MAX_TONES];
@@ -92,11 +94,16 @@ static QueueHandle_t cmdQueue;
 /* Keep static queue buffers in regular .bss (0 B CCM) so CCM-tight configs (e.g. cf2) also fit. */
 static uint8_t cmdQueueStorage[SYSID_CMD_QUEUE_LEN * sizeof(sysid_cmd_item_t)];
 static StaticQueue_t cmdQueueMgm;
-static volatile bool sysidStopRequested;
-static volatile bool sysidStopOverflow;
+static uint32_t cmdSeqProd;
+static uint32_t stopSeqProd;
+static uint32_t stopSeqCons;
 
 static inline uint16_t readU16Le(const uint8_t *p) {
   return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline bool isStopPending(void) {
+  return (int32_t)(__atomic_load_n(&stopSeqProd, __ATOMIC_ACQUIRE) - stopSeqCons) > 0;
 }
 
 static int16_t scaleDegsToI16(float degs) {
@@ -120,7 +127,9 @@ static uint16_t clampFloatToU16(float v) {
 }
 
 static bool isHoverGateOk(const setpoint_t *sp) {
-  return sp != NULL && supervisorCanFly() && supervisorIsFlying() &&
+  return sp != NULL &&
+         controllerGetType() == ControllerTypePID &&
+         supervisorIsArmed() && supervisorCanFly() && supervisorIsFlying() &&
          sp->mode.x == modeVelocity && sp->mode.y == modeVelocity &&
          sp->mode.z == modeAbs && sp->mode.roll == modeDisable &&
          sp->mode.pitch == modeDisable;
@@ -129,15 +138,17 @@ static bool isHoverGateOk(const setpoint_t *sp) {
 static void stopExciter(bool isFwSafetyTrip) {
   ctx.exciterActive = false;
   ctx.exciterMuteYawKd = false;
+  ctx.pendingNormalFinish = false;
   ctx.doubletWaitAlign = false;
   ctx.gyroConsecTicks = 0u;
   ctx.satConsecTicks = 0u;
   if (isFwSafetyTrip) {
+    ctx.muteYawKdStream = false;
     ctx.softAborted = true;
   }
 }
 
-static void stopStreamAndClearLatch(bool resetSegId) {
+static void stopStreamAndClearLatch(bool resetSession) {
   stopExciter(false);
   ctx.streamEnabled = false;
   ctx.streamAxisMonitor = SYSID_AXIS_NONE;
@@ -145,9 +156,9 @@ static void stopStreamAndClearLatch(bool resetSegId) {
   ctx.appliedYawKdMuted = false;
   ctx.softAborted = false;
   ctx.txDropPrev = false;
-  if (resetSegId) {
+  if (resetSession) {
     ctx.lastSegId = 0u;
-    ctx.activeSegId = 0u;
+    ctx.loadedMask = 0u;
   }
 }
 
@@ -245,8 +256,7 @@ static void handleCmdStart(const uint8_t *d, uint8_t size, const setpoint_t *sp)
       return;
     }
     ctx.numTones = 0u;
-    ctx.pulseTicks = (uint32_t)rampOrPulseMs / 2u;
-    ctx.totalTicks = 2u * ctx.pulseTicks;
+    ctx.totalTicks = (uint32_t)durationMs / 2u;
     ctx.rampTicks = 0u;
     ctx.doubletWaitAlign = true;
   } else {
@@ -257,13 +267,13 @@ static void handleCmdStart(const uint8_t *d, uint8_t size, const setpoint_t *sp)
   const float reqAmp = (float)ampCdegs * 0.01f;
   ctx.ampCap = (reqAmp < hardMax) ? reqAmp : hardMax;
   ctx.softAborted = false;
-  ctx.activeSegId = segId;
+  ctx.pendingNormalFinish = false;
   ctx.lastSegId = segId;
   ctx.activeAxis = axis;
   ctx.waveType = waveType;
   ctx.streamEnabled = true;
   ctx.streamAxisMonitor = axis;
-  if (axis != SYSID_AXIS_YAW) {
+  if (axis != SYSID_AXIS_YAW || muteYawKd == 0u) {
     ctx.muteYawKdStream = false;
   }
   ctx.exciterMuteYawKd = (axis == SYSID_AXIS_YAW) && (muteYawKd == 1u);
@@ -274,20 +284,24 @@ static void handleCmdStart(const uint8_t *d, uint8_t size, const setpoint_t *sp)
   ctx.exciterActive = true;
 }
 
-static void drainCommandQueue(const setpoint_t *sp) {
+static void drainCommandQueue(const setpoint_t *sp, bool discardStaleActive) {
   if (cmdQueue == NULL) {
     return;
   }
+  const uint32_t latestStop = __atomic_load_n(&stopSeqProd, __ATOMIC_ACQUIRE);
+  bool stopApplied = !((int32_t)(latestStop - stopSeqCons) > 0);
   sysid_cmd_item_t item;
   while (xQueueReceive(cmdQueue, &item, 0) == pdTRUE) {
+    const bool beforeStop = !stopApplied && ((int32_t)(item.seq - latestStop) <= 0);
+    if (!stopApplied && !beforeStop) {
+      stopExciter(false);
+      stopSeqCons = latestStop;
+      stopApplied = true;
+    }
     if (item.size < 2u || item.data[0] != SYSID_BSYNC_MAGIC) {
       continue;
     }
     switch (item.data[1]) {
-      case SYSID_CMD_STOP:
-        stopExciter(false);
-        sysidStopRequested = false;
-        break;
       case SYSID_CMD_STREAM:
         handleCmdStream(item.data, item.size);
         break;
@@ -295,10 +309,13 @@ static void drainCommandQueue(const setpoint_t *sp) {
         handleCmdLoadTones(item.data, item.size);
         break;
       case SYSID_CMD_START:
-        handleCmdStart(item.data, item.size, sp);
+        if (!beforeStop && !discardStaleActive) {
+          handleCmdStart(item.data, item.size, sp);
+        }
         break;
       case SYSID_CMD_HEARTBEAT:
-        if (item.size == 4u && ctx.exciterActive && item.data[2] == ctx.activeSegId) {
+        if (!beforeStop && !discardStaleActive &&
+            item.size == 4u && ctx.exciterActive && item.data[2] == ctx.lastSegId) {
           ctx.lastHbTick = xTaskGetTickCount();
         }
         break;
@@ -306,10 +323,9 @@ static void drainCommandQueue(const setpoint_t *sp) {
         break;
     }
   }
-  if (sysidStopOverflow) {
+  if (!stopApplied) {
     stopExciter(false);
-    sysidStopOverflow = false;
-    sysidStopRequested = false;
+    stopSeqCons = latestStop;
   }
 }
 
@@ -318,8 +334,9 @@ void sysidBsyncInit(void) {
     return;
   }
   memset(&ctx, 0, sizeof(ctx));
-  sysidStopRequested = false;
-  sysidStopOverflow = false;
+  cmdSeqProd = 0u;
+  __atomic_store_n(&stopSeqProd, 0u, __ATOMIC_RELEASE);
+  stopSeqCons = 0u;
   cmdQueue = xQueueCreateStatic(SYSID_CMD_QUEUE_LEN, sizeof(sysid_cmd_item_t),
                                 cmdQueueStorage, &cmdQueueMgm);
   ctx.isInit = true;
@@ -330,22 +347,22 @@ void sysidBsyncHandleUplink(const uint8_t *data, uint8_t size) {
       data[0] != SYSID_BSYNC_MAGIC || cmdQueue == NULL) {
     return;
   }
-  const bool isStop = (data[1] == SYSID_CMD_STOP);
-  if (isStop) {
-    sysidStopRequested = true;
+  const uint32_t seq = ++cmdSeqProd;
+  if (data[1] == SYSID_CMD_STOP) {
+    __atomic_store_n(&stopSeqProd, seq, __ATOMIC_RELEASE);
+    return;
   }
   sysid_cmd_item_t item;
+  item.seq = seq;
   item.size = size;
   memcpy(item.data, data, size);
-  if (xQueueSend(cmdQueue, &item, 0) != pdTRUE && isStop) {
-    sysidStopOverflow = true;
-  }
+  (void)xQueueSend(cmdQueue, &item, 0);
 }
 
 bool sysidBsyncShouldMuteYawKd(void) {
   bool mute = false;
   if (supervisorIsArmed() && crtpIsConnected()) {
-    if (ctx.exciterActive && !sysidStopRequested) {
+    if (ctx.exciterActive && !isStopPending()) {
       mute = (ctx.activeAxis == SYSID_AXIS_YAW) && ctx.exciterMuteYawKd;
     } else if (ctx.streamEnabled) {
       mute = (ctx.streamAxisMonitor == SYSID_AXIS_YAW) && ctx.muteYawKdStream;
@@ -384,7 +401,7 @@ static float evalExciterSample(stabilizerStep_t step) {
     if (u > ctx.ampCap) { u = ctx.ampCap; }
     else if (u < -ctx.ampCap) { u = -ctx.ampCap; }
     if (++ctx.tickIdx >= ctx.totalTicks) {
-      stopExciter(false);
+      ctx.pendingNormalFinish = true;
     }
     return u;
   }
@@ -397,9 +414,9 @@ static float evalExciterSample(stabilizerStep_t step) {
     ctx.doubletWaitAlign = false;
   }
   const float firstSign = (ctx.waveType == SYSID_WAVE_DOUBLET_POS) ? 1.0f : -1.0f;
-  const float u = (ctx.tickIdx < ctx.pulseTicks) ? (firstSign * ctx.ampCap) : (-firstSign * ctx.ampCap);
+  const float u = (ctx.tickIdx < (ctx.totalTicks / 2u)) ? (firstSign * ctx.ampCap) : (-firstSign * ctx.ampCap);
   if (++ctx.tickIdx >= ctx.totalTicks) {
-    stopExciter(false);
+    ctx.pendingNormalFinish = true;
   }
   return u;
 }
@@ -420,7 +437,7 @@ void sysidBsyncStepAndInject(stabilizerStep_t stabilizerStep,
                             fabsf(sensors->gyro.y) <= SYSID_MAX_GYRO_DEGS &&
                             fabsf(sensors->gyro.z) <= SYSID_MAX_GYRO_DEGS);
 
-    if (sysidStopRequested) {
+    if (ctx.pendingNormalFinish || isStopPending()) {
       stopExciter(false);
     } else if ((uint32_t)(nowTick - ctx.lastHbTick) > M2T(SYSID_WDT_TIMEOUT_MS) ||
                !isHoverGateOk(setpoint) ||
@@ -476,21 +493,29 @@ void sysidBsyncOnStabilizerTick(stabilizerStep_t stabilizerStep,
                                 bool hitIdle) {
   const bool nowConnected = crtpIsConnected();
   const bool nowArmed = supervisorIsArmed();
-  const bool disconnectEdge = ctx.prevConnected && !nowConnected;
-  const bool disarmEdge = ctx.prevArmed && !nowArmed;
+  const bool edgeReset = (ctx.prevConnected && !nowConnected) || (ctx.prevArmed && !nowArmed);
   ctx.prevConnected = nowConnected;
   ctx.prevArmed = nowArmed;
 
-  if (disconnectEdge || disarmEdge) {
+  if (edgeReset) {
     stopStreamAndClearLatch(true);
   }
 
-  if (ctx.exciterActive && RATE_DO_EXECUTE(ATTITUDE_RATE, stabilizerStep)) {
+  if (controllerGetType() != ControllerTypePID) {
+    if (ctx.exciterActive) {
+      stopExciter(true);
+    }
+    memset(&ctx.snap, 0, sizeof(ctx.snap));
+    ctx.snap.axis = ctx.streamAxisMonitor;
+  } else if (ctx.exciterActive && RATE_DO_EXECUTE(ATTITUDE_RATE, stabilizerStep)) {
     if (isCapped || hitIdle) {
       if (ctx.satConsecTicks < 0xFFFFu) { ctx.satConsecTicks++; }
       if (ctx.satConsecTicks >= SYSID_SAT_DEBOUNCE_TICKS) { stopExciter(true); }
     } else {
       ctx.satConsecTicks = 0u;
+    }
+    if (ctx.pendingNormalFinish && ctx.exciterActive) {
+      stopExciter(false);
     }
   }
 
@@ -536,14 +561,15 @@ void sysidBsyncOnStabilizerTick(stabilizerStep_t stabilizerStep,
     }
   }
 
-  drainCommandQueue(setpoint);
+  drainCommandQueue(setpoint, edgeReset);
 }
 
 #ifdef UNIT_TEST_MODE
 void sysidBsyncResetForTest(void) {
   memset(&ctx, 0, sizeof(ctx));
-  sysidStopRequested = false;
-  sysidStopOverflow = false;
+  cmdSeqProd = 0u;
+  __atomic_store_n(&stopSeqProd, 0u, __ATOMIC_RELEASE);
+  stopSeqCons = 0u;
   cmdQueue = NULL;
 }
 uint32_t sysidBsyncGetTxDropCountForTest(void) { return ctx.txDropCnt; }

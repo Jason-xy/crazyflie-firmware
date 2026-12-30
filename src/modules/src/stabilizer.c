@@ -453,8 +453,9 @@ static void stabilizerTask(void* param)
       // Critical for safety, be careful if you modify this code!
       // The supervisor will already set thrust to 0 in the setpoint if needed, but to be extra sure prevent motors from running.
       const bool motorsAllowed = supervisorAreMotorsAllowedToRun();
-      const bool isCapped = motorsAllowed ? controlMotors(&control) : false;
+      bool isCapped = false;
       if (motorsAllowed) {
+        isCapped = controlMotors(&control);
 #ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
         motorsBurstDshot();
 #endif
@@ -463,9 +464,9 @@ static void stabilizerTask(void* param)
       }
 #ifdef CONFIG_SYSID_BSYNC
       const uint32_t idle = powerDistributionGetIdleThrust();
-      const bool hitIdle = (idle > 0u && motorsAllowed &&
+      const bool hitIdle = motorsAllowed &&
           (motorPwm.motors.m1 <= idle || motorPwm.motors.m2 <= idle ||
-           motorPwm.motors.m3 <= idle || motorPwm.motors.m4 <= idle));
+           motorPwm.motors.m3 <= idle || motorPwm.motors.m4 <= idle);
       sysidBsyncOnStabilizerTick(stabilizerStep, &setpoint, isCapped, hitIdle);
 #else
       (void)isCapped;
