@@ -166,6 +166,9 @@ void healthRunTests(sensorData_t *sensors)
 {
   const MotorHealthTestDef* healthTestSettings;
   int32_t sampleIndex;
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
+  bool dshotSent = false;
+#endif
 
   /* Propeller test */
   if (testState == configureAcc)
@@ -180,6 +183,9 @@ void healthRunTests(sensorData_t *sensors)
     minSingleLoadedVoltage[MOTOR_M4] = minLoadedVoltage;
     // Make sure motors are stopped first.
     motorsStop();
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
+    dshotSent = true;
+#endif
   }
   if (testState == measureNoiseFloor)
   {
@@ -273,6 +279,9 @@ void healthRunTests(sensorData_t *sensors)
     else if (tick == 50)
     {
       motorsStop();
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
+      dshotSent = true;
+#endif
       testState = evaluateBatResult;
     }
     tick++;
@@ -337,6 +346,17 @@ void healthRunTests(sensorData_t *sensors)
     testState = testDone;
     motorPass |= (1 << HEALTH_MOTOR_TEST_FINISHED_BIT);
   }
+
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
+  if (!dshotSent)
+  {
+    for (uint32_t i = 0; i < NBR_OF_MOTORS; i++)
+    {
+      motorsSetRatio(i, motorsGetRatio(i));
+    }
+    motorsBurstDshot();
+  }
+#endif
 }
 
 /**
