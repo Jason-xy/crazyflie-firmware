@@ -377,6 +377,7 @@ static void postTransitionActions(SupervisorMem_t* this, const supervisorState_t
     this->armingSpinupStartTick = currentTick;
     this->allMotorsInRangeStartTick = 0;
     this->motorsNotRespondingStartTick = 0;
+    this->latestThrustTick = 0;
 #ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT_BIDIRECTIONAL
     this->rpmAtArmingFailMask = 0;
     this->motorsNotRespondingMask = 0;
@@ -391,7 +392,12 @@ static void postTransitionActions(SupervisorMem_t* this, const supervisorState_t
     if (!AUTO_ARMING){
       DEBUG_PRINT("Ready to fly\n");
     }
+    this->latestThrustTick = 0;
     supervisorSetLatestArmingTime(this, currentTick);
+  }
+
+  if (newState == supervisorStateReset) {
+    this->latestThrustTick = 0;
   }
 
   if (newState == supervisorStateLanded) {

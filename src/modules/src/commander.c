@@ -76,8 +76,10 @@ void commanderInit(void)
 void commanderBlock(bool doBlock)
 {
   if (doBlock) {
-    setpointsBlocked = true;
-    xQueueOverwrite(setpointQueue, &nullSetpoint);
+    if (!setpointsBlocked) {
+      setpointsBlocked = true;
+      xQueueOverwrite(setpointQueue, &nullSetpoint);
+    }
   } else if (setpointsBlocked) {
     xQueueOverwrite(setpointQueue, &nullSetpoint);
     setpointsBlocked = false;
