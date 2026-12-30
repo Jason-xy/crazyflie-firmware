@@ -30,10 +30,8 @@
 
 /*FreeRtos includes*/
 #include "FreeRTOS.h"
-#include "queue.h"
+#include "task.h"
 #include "semphr.h"
-#include "event_groups.h"
-#include "stream_buffer.h"
 #include "debug.h"
 
 #include "autoconf.h"
@@ -41,14 +39,20 @@
 #include "nvic.h"
 #include "uart2.h"
 #include "cfassert.h"
-#include "config.h"
 #include "nvicconf.h"
 #include "static_mem.h"
+#include "log.h"
+
+#define UART2_RX_RING_SIZE 256u
+#define UART2_RX_RING_MASK (UART2_RX_RING_SIZE - 1u)
+#define UART2_TX_DONE_TIMEOUT_MS 200u
 
 static xSemaphoreHandle uartBusy;
 static StaticSemaphore_t uartBusyBuffer;
 static xSemaphoreHandle waitUntilSendDone;
 static StaticSemaphore_t waitUntilSendDoneBuffer;
+static xSemaphoreHandle txDoneSem;
+static StaticSemaphore_t txDoneSemBuffer;
 
 static bool isInit = false;
 
@@ -59,10 +63,20 @@ static bool    isUartDmaInitialized;
 static uint32_t initialDMACount;
 #endif
 
-static StreamBufferHandle_t rxStream;
-static EventGroupHandle_t isrEvents;
+static uint8_t rxRing[UART2_RX_RING_SIZE];
+static volatile uint32_t rxHead = 0;
+static volatile uint32_t rxTail = 0;
+static TaskHandle_t volatile rxWaitTask = NULL;
+static volatile uint32_t rxWantedBytes = 1;
 
-static bool hasOverrun = false;
+static uint16_t uart2OreCnt = 0;
+static uint16_t uart2ErrCnt = 0;
+static uint16_t uart2RxDrop = 0;
+static uint16_t uart2RxHiWtr = 0;
+
+static volatile size_t txSize = 0;
+static volatile size_t txIdx = 0;
+static uint8_t * volatile txBuffer = NULL;
 
 #ifndef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
 /**
@@ -111,8 +125,17 @@ void uart2Init(const uint32_t baudrate)
 
   // initialize the FreeRTOS structures first, to prevent null pointers in interrupts
   waitUntilSendDone = xSemaphoreCreateBinaryStatic(&waitUntilSendDoneBuffer); // initialized as blocking
+  txDoneSem = xSemaphoreCreateBinaryStatic(&txDoneSemBuffer); // initialized as blocking
   uartBusy = xSemaphoreCreateBinaryStatic(&uartBusyBuffer); // initialized as blocking
   xSemaphoreGive(uartBusy); // but we give it because the uart isn't busy at initialization
+
+  rxHead = 0;
+  rxTail = 0;
+  rxWaitTask = NULL;
+  rxWantedBytes = 1;
+  txIdx = 0;
+  txSize = 0;
+  txBuffer = NULL;
 
   /* Enable GPIO and USART clock */
   RCC_AHB1PeriphClockCmd(UART2_GPIO_PERIF, ENABLE);
@@ -148,7 +171,16 @@ void uart2Init(const uint32_t baudrate)
   uart2DmaInit();
 #endif
 
-  // Configure Rx buffer not empty interrupt
+  // Enable UART and clear any residual status/data flags before enabling IRQs
+  USART_Cmd(UART2_TYPE, ENABLE);
+  (void)UART2_TYPE->SR;
+  (void)UART2_TYPE->DR;
+  NVIC_ClearPendingIRQ(UART2_IRQ);
+
+  isInit = true;
+  __DMB();
+
+  // Configure RXNE + IDLE interrupts and NVIC last, after all state is ready
   NVIC_InitStructure.NVIC_IRQChannel = UART2_IRQ;
   NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0;
   NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
@@ -156,18 +188,7 @@ void uart2Init(const uint32_t baudrate)
   NVIC_Init(&NVIC_InitStructure);
 
   USART_ITConfig(UART2_TYPE, USART_IT_RXNE, ENABLE);
-
-  //Enable UART
-  USART_Cmd(UART2_TYPE, ENABLE);
-
-  USART_ITConfig(UART2_TYPE, USART_IT_RXNE, ENABLE);
-
-  isrEvents = xEventGroupCreate();
-
-  rxStream = xStreamBufferCreate( 200, 1);
-  ASSERT(rxStream);
-
-  isInit = true;
+  USART_ITConfig(UART2_TYPE, USART_IT_IDLE, ENABLE);
 }
 
 bool uart2Test(void)
@@ -175,29 +196,36 @@ bool uart2Test(void)
   return isInit;
 }
 
-static const int TX_DONE = (1<<0);
-
-static size_t txSize = 0;
-static size_t txIdx = 0;
-static uint8_t * txBuffer = 0;
-
 void uart2SendData(uint32_t size, uint8_t* data)
 {
-  if (!isInit)
+  if (!isInit || size == 0 || data == NULL)
     return;
 
+  xSemaphoreTake(uartBusy, portMAX_DELAY);
+
+  // Clear any stale completion token before arming TXE
+  xSemaphoreTake(txDoneSem, 0);
+
+  taskENTER_CRITICAL();
   txIdx = 0;
   txSize = size;
   txBuffer = data;
-
+  __DMB();
   USART_ITConfig(UART2_TYPE, USART_IT_TXE, ENABLE);
+  taskEXIT_CRITICAL();
 
-  xEventGroupWaitBits(isrEvents,
-                      TX_DONE,
-                      pdTRUE, // Clear bits before returning
-                      pdTRUE, // Wait for all bits
-                      portMAX_DELAY);
+  if (xSemaphoreTake(txDoneSem, M2T(UART2_TX_DONE_TIMEOUT_MS)) != pdTRUE) {
+    taskENTER_CRITICAL();
+    USART_ITConfig(UART2_TYPE, USART_IT_TXE, DISABLE);
+    USART_ITConfig(UART2_TYPE, USART_IT_TC, DISABLE);
+    txBuffer = NULL;
+    txSize = 0;
+    txIdx = 0;
+    uart2ErrCnt++;
+    taskEXIT_CRITICAL();
+  }
 
+  xSemaphoreGive(uartBusy);
 }
 
 void uart2SendDataDmaBlocking(uint32_t size, uint8_t* data)
@@ -259,34 +287,85 @@ void uart2Getchar(char * ch)
   uart2GetData(1, (uint8_t*) ch);
 }
 
-int uart2GetDataWithTimeout(size_t size, uint8_t * buffer, const uint32_t timeoutTicks) {
-  size_t sizeLeft = size;
-  uint32_t timeoutEnd = xTaskGetTickCount() + timeoutTicks;
-  while (sizeLeft > 0 && timeoutEnd > xTaskGetTickCount()) {
-    xStreamBufferSetTriggerLevel(rxStream, sizeLeft);
-    uint32_t ticksToWait = timeoutEnd - xTaskGetTickCount();
-    sizeLeft -= xStreamBufferReceive(rxStream, &buffer[size-sizeLeft], sizeLeft, ticksToWait);
+static size_t uart2ReadRing(uint8_t *buffer, size_t maxLen)
+{
+  uint32_t head = rxHead;
+  __DMB();
+  uint32_t tail = rxTail;
+  uint32_t avail = head - tail;
+  if (avail == 0) {
+    return 0;
+  }
+  size_t toRead = (avail < maxLen) ? (size_t)avail : maxLen;
+  for (size_t i = 0; i < toRead; i++) {
+    buffer[i] = rxRing[(tail + i) & UART2_RX_RING_MASK];
+  }
+  __DMB();
+  rxTail = tail + (uint32_t)toRead;
+  return toRead;
+}
+
+static int uart2GetDataInternal(size_t size, uint8_t *buffer, const TickType_t timeoutTicks, const bool waitForever)
+{
+  if (!isInit || size == 0 || buffer == NULL) {
+    return 0;
+  }
+  size_t received = uart2ReadRing(buffer, size);
+  if (received >= size || (!waitForever && timeoutTicks == 0)) {
+    return (int)received;
   }
 
-  return size - sizeLeft;
+  const TickType_t startTick = xTaskGetTickCount();
+  const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+  ulTaskNotifyTake(pdTRUE, 0);
+
+  while (received < size) {
+    size_t n = uart2ReadRing(&buffer[received], size - received);
+    if (n > 0) {
+      received += n;
+      continue;
+    }
+
+    TickType_t remTicks = portMAX_DELAY;
+    if (!waitForever) {
+      TickType_t elapsed = xTaskGetTickCount() - startTick;
+      if (elapsed >= timeoutTicks) {
+        break;
+      }
+      remTicks = timeoutTicks - elapsed;
+    }
+
+    size_t remaining = size - received;
+    rxWantedBytes = (remaining < (UART2_RX_RING_SIZE / 2u))
+                      ? (uint32_t)remaining
+                      : (UART2_RX_RING_SIZE / 2u);
+    __DMB();
+    rxWaitTask = self;
+    __DMB();
+
+    // Re-check ring occupancy after publishing waiter/threshold to prevent missed wakeup
+    if ((rxHead - rxTail) > 0) {
+      continue;
+    }
+    ulTaskNotifyTake(pdTRUE, remTicks);
+  }
+
+  rxWaitTask = NULL;
+  __DMB();
+  ulTaskNotifyTake(pdTRUE, 0);
+  return (int)received;
+}
+
+int uart2GetDataWithTimeout(size_t size, uint8_t * buffer, const uint32_t timeoutTicks) {
+  return uart2GetDataInternal(size, buffer, timeoutTicks, timeoutTicks == portMAX_DELAY);
 }
 
 int uart2GetData(size_t size, uint8_t * buffer) {
-  size_t sizeLeft = size;
-  while (sizeLeft > 0) {
-    xStreamBufferSetTriggerLevel(rxStream, sizeLeft);
-    sizeLeft -= xStreamBufferReceive(rxStream, &buffer[size-sizeLeft], sizeLeft, portMAX_DELAY);
-  }
-
-  return size;
+  return uart2GetDataInternal(size, buffer, portMAX_DELAY, true);
 }
 
-bool uart2DidOverrun()
-{
-  bool result = hasOverrun;
-  hasOverrun = false;
-
-  return result;
+bool uart2DidOverrun() {
+  return uart2OreCnt > 0;
 }
 
 #ifndef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
@@ -307,46 +386,67 @@ void __attribute__((used)) DMA1_Stream6_IRQHandler(void)
 
 void __attribute__((used)) USART2_IRQHandler(void)
 {
+  BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+  uint16_t sr = UART2_TYPE->SR;
 
-  uint32_t status = UART2_TYPE->SR;
-  if ((UART2_TYPE->SR & USART_FLAG_RXNE) != 0)
-  {
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    uint8_t rxData = USART_ReceiveData(UART2_TYPE) & 0x00FF;
-    xStreamBufferSendFromISR(rxStream, &rxData, 1, &xHigherPriorityTaskWoken );
-    portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
-  }
+  if ((sr & (USART_FLAG_RXNE | USART_FLAG_ORE | USART_FLAG_FE |
+             USART_FLAG_NE | USART_FLAG_PE | USART_FLAG_IDLE)) != 0) {
+    // RM0090: single SR read followed by single DR read clears RXNE/ORE/FE/NE/PE/IDLE
+    uint8_t dr = (uint8_t)(UART2_TYPE->DR & 0x00FFu);
 
-  if ((UART2_TYPE->SR & USART_FLAG_TXE) != 0)
-  {
-    if (txBuffer != 0) {
-      uint8_t byteToWrite = txBuffer[txIdx++];
-      UART2_TYPE->DR = (byteToWrite & 0x00FF);
+    if ((sr & USART_FLAG_ORE) != 0) {
+      uart2OreCnt++;
+    }
+    if ((sr & (USART_FLAG_FE | USART_FLAG_NE | USART_FLAG_PE)) != 0) {
+      uart2ErrCnt++;
+    }
 
-      if (txSize == txIdx) {
-        USART_ITConfig(UART2_TYPE, USART_IT_TXE, DISABLE);
+    if ((sr & USART_FLAG_RXNE) != 0 && (sr & (USART_FLAG_FE | USART_FLAG_PE)) == 0) {
+      uint32_t head = rxHead;
+      uint32_t used = head - rxTail;
+      if (used < UART2_RX_RING_SIZE) {
+        rxRing[head & UART2_RX_RING_MASK] = dr;
+        __DMB();
+        rxHead = head + 1u;
+        used++;
+        if (used > uart2RxHiWtr) {
+          uart2RxHiWtr = (uint16_t)used;
+        }
+      } else {
+        uart2RxDrop++;
+      }
+    }
 
-        txBuffer = 0;
-
-        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-        xEventGroupSetBitsFromISR(isrEvents, TX_DONE, &xHigherPriorityTaskWoken );
-        portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
+    TaskHandle_t waiter = rxWaitTask;
+    if (waiter != NULL) {
+      uint32_t used = rxHead - rxTail;
+      uint32_t wanted = rxWantedBytes;
+      if (((sr & USART_FLAG_IDLE) != 0 && used > 0) || used >= wanted) {
+        vTaskNotifyGiveFromISR(waiter, &xHigherPriorityTaskWoken);
       }
     }
   }
 
-  if ((status & USART_FLAG_ORE) != 0 ||
-      (status & USART_FLAG_NE) != 0 ||
-      (status & USART_FLAG_FE) != 0 ||
-      (status & USART_FLAG_PE) != 0) {
-    /** if we get here, the error is most likely caused by an overrun!
-     * - PE (Parity error), FE (Framing error), NE (Noise error), ORE (OverRun error)
-     * - and IDLE (Idle line detected) pending bits are cleared by software sequence:
-     * - reading USART_SR register followed reading the USART_DR register.
-     */
-    asm volatile ("" : "=m" (UART2_TYPE->SR) : "r" (UART2_TYPE->SR)); // force non-optimizable reads
-    asm volatile ("" : "=m" (UART2_TYPE->DR) : "r" (UART2_TYPE->DR)); // of these two registers
-
-    hasOverrun = true;
+  if ((sr & USART_FLAG_TXE) != 0 && (UART2_TYPE->CR1 & USART_CR1_TXEIE) != 0) {
+    uint8_t *buf = txBuffer;
+    if (buf != NULL) {
+      UART2_TYPE->DR = (uint16_t)(buf[txIdx++] & 0x00FFu);
+      if (txIdx >= txSize) {
+        USART_ITConfig(UART2_TYPE, USART_IT_TXE, DISABLE);
+        txBuffer = NULL;
+        xSemaphoreGiveFromISR(txDoneSem, &xHigherPriorityTaskWoken);
+      }
+    } else {
+      USART_ITConfig(UART2_TYPE, USART_IT_TXE, DISABLE);
+    }
   }
+
+  portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
+
+LOG_GROUP_START(uart2)
+LOG_ADD(LOG_UINT16, oreCnt, &uart2OreCnt)
+LOG_ADD(LOG_UINT16, errCnt, &uart2ErrCnt)
+LOG_ADD(LOG_UINT16, rxDrop, &uart2RxDrop)
+LOG_ADD(LOG_UINT16, rxHiWtr, &uart2RxHiWtr)
+LOG_GROUP_STOP(uart2)
