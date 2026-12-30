@@ -57,6 +57,9 @@
 #include "statsCnt.h"
 #include "static_mem.h"
 #include "rateSupervisor.h"
+#ifdef CONFIG_SYSID_BSYNC
+#include "sysid_bsync.h"
+#endif
 
 static bool isInit;
 
@@ -339,12 +342,13 @@ static void logCapWarning(const bool isCapped) {
   #endif
 }
 
-static void controlMotors(const control_t* control) {
+static bool controlMotors(const control_t* control) {
   powerDistribution(control, &motorThrustUncapped);
   batteryCompensation(&motorThrustUncapped, &motorThrustBatCompUncapped);
   const bool isCapped = powerDistributionCap(&motorThrustBatCompUncapped, &motorPwm);
   logCapWarning(isCapped);
   setMotorRatios(&motorPwm);
+  return isCapped;
 }
 
 void rateSupervisorTask(void *pvParameters) {
@@ -448,14 +452,24 @@ static void stabilizerTask(void* param)
 
       // Critical for safety, be careful if you modify this code!
       // The supervisor will already set thrust to 0 in the setpoint if needed, but to be extra sure prevent motors from running.
-      if (supervisorAreMotorsAllowedToRun()) {
-        controlMotors(&control);
+      const bool motorsAllowed = supervisorAreMotorsAllowedToRun();
+      const bool isCapped = motorsAllowed ? controlMotors(&control) : false;
+      if (motorsAllowed) {
 #ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
         motorsBurstDshot();
 #endif
       } else {
         motorsStop();
       }
+#ifdef CONFIG_SYSID_BSYNC
+      const uint32_t idle = powerDistributionGetIdleThrust();
+      const bool hitIdle = (idle > 0u && motorsAllowed &&
+          (motorPwm.motors.m1 <= idle || motorPwm.motors.m2 <= idle ||
+           motorPwm.motors.m3 <= idle || motorPwm.motors.m4 <= idle));
+      sysidBsyncOnStabilizerTick(stabilizerStep, &setpoint, isCapped, hitIdle);
+#else
+      (void)isCapped;
+#endif
 
       // Compute compressed log formats
       compressState();

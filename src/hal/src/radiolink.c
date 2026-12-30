@@ -45,7 +45,7 @@
 #include "static_mem.h"
 #include "cfassert.h"
 
-#define RADIOLINK_TX_QUEUE_SIZE (1)
+#define RADIOLINK_TX_QUEUE_SIZE (4)
 #define RADIOLINK_CRTP_QUEUE_SIZE (5)
 #define RADIO_ACTIVITY_TIMEOUT_MS CONFIG_RADIO_ACTIVITY_TIMEOUT_MS
 

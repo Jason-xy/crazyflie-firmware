@@ -43,6 +43,9 @@
 #include "ledseq.h"
 #include "worker.h"
 #include "supervisor.h"
+#ifdef CONFIG_SYSID_BSYNC
+#include "sysid_bsync.h"
+#endif
 
 #define DEBUG_MODULE "PLAT"
 #include "debug.h"
@@ -80,6 +83,9 @@ void platformserviceInit(void)
     return;
 
   appchannelInit();
+#ifdef CONFIG_SYSID_BSYNC
+  sysidBsyncInit();
+#endif
 
   //Start the task
   STATIC_MEM_TASK_CREATE(platformSrvTask, platformSrvTask, PLATFORM_SRV_TASK_NAME, NULL, PLATFORM_SRV_TASK_PRI);
@@ -111,6 +117,12 @@ static void platformSrvTask(void* prm)
         versionCommandProcess(&p);
         break;
       case appChannel:
+#ifdef CONFIG_SYSID_BSYNC
+        if (p.size >= 2 && p.data[0] == SYSID_BSYNC_MAGIC) {
+          sysidBsyncHandleUplink(p.data, p.size);
+          break;
+        }
+#endif
         appchannelIncomingPacket(&p);
         break;
       default:
