@@ -553,14 +553,20 @@ static uint16_t dshotDecodeTelemetryPacket(const uint32_t *buffer, uint32_t gcrE
       return DSHOT_TELEMETRY_INVALID;
   }
 
-  static const uint32_t decode[32] = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 0, 13, 14, 15,
-      0, 0, 2, 3, 0, 5, 6, 7, 0, 0, 8, 1, 0, 4, 12, 0 };
+  static const uint8_t decode[32] = {
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff,    9,   10,   11, 0xff,   13,   14,   15,
+      0xff, 0xff,    2,    3, 0xff,    5,    6,    7,
+      0xff,    0,    8,    1, 0xff,    4,   12, 0xff };
 
-  uint32_t decodedValue = decode[value & 0x1f];
-  decodedValue |= decode[(value >> 5) & 0x1f] << 4;
-  decodedValue |= decode[(value >> 10) & 0x1f] << 8;
-  decodedValue |= decode[(value >> 15) & 0x1f] << 12;
+  uint32_t decodedValue = 0;
+  for (uint32_t i = 0; i < 4; i++) {
+      const uint8_t nibble = decode[(value >> (i * 5)) & 0x1f];
+      if (nibble == 0xff) {
+          return DSHOT_TELEMETRY_INVALID;
+      }
+      decodedValue |= ((uint32_t)nibble) << (i * 4);
+  }
 
   uint32_t csum = decodedValue;
   csum = csum ^ (csum >> 8); // xor bytes
