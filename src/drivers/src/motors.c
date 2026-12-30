@@ -43,6 +43,7 @@
 
 #include "motors.h"
 #include "pm.h"
+#include "supervisor.h"
 #include "debug.h"
 #include "power_distribution.h"
 #include "nvicconf.h"
@@ -729,8 +730,12 @@ void motorsSetRatio(uint32_t id, uint16_t ithrust)
 
     uint16_t ratio = ithrust;
 
-    // Override ratio in case of motorSetEnable
-    if (motorSetEnable == 1)
+    // Emergency stop and locked states always override motorPowerSet
+    if (supervisorIsLocked() || supervisorIsEmergencyStopRequested())
+    {
+      ratio = 0;
+    }
+    else if (motorSetEnable == 1)
     {
       ratio = motorPowerSet[id];
     }

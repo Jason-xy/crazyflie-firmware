@@ -155,6 +155,7 @@ static bool healthIsSafeState(void)
          !supervisorIsFlying() &&
          !supervisorIsArmed() &&
          !supervisorIsCrashed() &&
+         !supervisorIsTumbled() &&
          !supervisorIsEmergencyStopRequested();
 }
 
@@ -162,6 +163,15 @@ static uint16_t healthGetEffectiveBatTestRatio(void)
 {
   const MotorHealthTestDef* settings = motorsGetHealthTestSettings(0);
   return batTestPWMRatio > 0 ? batTestPWMRatio : settings->onPeriodPWMRatioBat;
+}
+
+static bool healthIsBatTestRatioEffective(uint16_t ratio)
+{
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
+  return (ratio >> 5) >= DSHOT_MIN_THROTTLE;
+#else
+  return ratio > 0;
+#endif
 }
 
 static void healthAbortTest(void)
@@ -197,13 +207,13 @@ bool healthShallWeRunTest(void)
     testState = configureAcc;
   } else if (startBatTest != false) {
     startBatTest = false;
+    batteryPass = 0;
+    batterySag = 0.0f;
     if (!healthIsSafeState()) {
       return false;
     }
-    if (healthGetEffectiveBatTestRatio() == 0) {
-      batteryPass = 0;
-      batterySag = 0.0f;
-      DEBUG_PRINT("Battery test rejected: effective PWM ratio is 0\n");
+    if (!healthIsBatTestRatioEffective(healthGetEffectiveBatTestRatio())) {
+      DEBUG_PRINT("Battery test rejected: effective PWM ratio produces zero load\n");
       return false;
     }
     tick = 0;
@@ -315,7 +325,7 @@ void healthRunTests(sensorData_t *sensors)
   else if (testState == testBattery)
   {
     const uint16_t batRatio = healthGetEffectiveBatTestRatio();
-    if (batRatio == 0)
+    if (!healthIsBatTestRatioEffective(batRatio))
     {
       batteryPass = 0;
       batterySag = 0.0f;
@@ -332,6 +342,13 @@ void healthRunTests(sensorData_t *sensors)
     {
       for (uint32_t i = 0; i < NBR_OF_MOTORS; i++)
       {
+        if (tick > 1 && !healthIsBatTestRatioEffective(motorsGetRatio(i)))
+        {
+          batteryPass = 0;
+          batterySag = 0.0f;
+          healthAbortTest();
+          return;
+        }
         targetRatios[i] = batRatio;
       }
       if (tick > 1 && pmGetBatteryVoltage() < minLoadedVoltage)
@@ -373,6 +390,8 @@ void healthRunTests(sensorData_t *sensors)
                   (double)(batterySag), (double)(BAT_LOADING_SAG_THRESHOLD));
       batteryPass = 1;
     }
+    startPropTest = false;
+    startBatTest = false;
     testState = testDone;
   }
   else if (testState == evaluatePropResult)
@@ -404,6 +423,8 @@ void healthRunTests(sensorData_t *sensors)
     }
 #endif
     motorTestCount++;
+    startPropTest = false;
+    startBatTest = false;
     testState = testDone;
     motorPass |= (1 << HEALTH_MOTOR_TEST_FINISHED_BIT);
   }
