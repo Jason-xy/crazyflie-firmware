@@ -128,6 +128,14 @@ bool supervisorIsLocked();
 bool supervisorIsCrashed();
 
 /**
+ * @brief Query if an emergency stop has been requested or the emergency stop watchdog has expired
+ *
+ * @return true
+ * @return false
+ */
+bool supervisorIsEmergencyStopRequested(void);
+
+/**
  * @brief Request the system to be recover if crashed.
  *
  * @param doRecover true - request recovery. false - request crashed.

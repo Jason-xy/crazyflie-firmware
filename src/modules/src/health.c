@@ -44,6 +44,7 @@
 #include "motors.h"
 #include "sensors.h"
 #include "pm.h"
+#include "supervisor.h"
 #include "autoconf.h"
 
 #include "static_mem.h"
@@ -147,16 +148,66 @@ static bool evaluatePropTest(float low, float high, float value, uint8_t motor)
   return true;
 }
 
+static bool healthIsSafeState(void)
+{
+  return !supervisorIsLocked() &&
+         !supervisorCanFly() &&
+         !supervisorIsFlying() &&
+         !supervisorIsArmed() &&
+         !supervisorIsCrashed() &&
+         !supervisorIsEmergencyStopRequested();
+}
+
+static uint16_t healthGetEffectiveBatTestRatio(void)
+{
+  const MotorHealthTestDef* settings = motorsGetHealthTestSettings(0);
+  return batTestPWMRatio > 0 ? batTestPWMRatio : settings->onPeriodPWMRatioBat;
+}
+
+static void healthAbortTest(void)
+{
+  motorsStop();
+  sensorsSetAccMode(ACC_MODE_FLIGHT);
+  startPropTest = false;
+  startBatTest = false;
+  tick = 0;
+  motorToTest = 0;
+  nrFailedTests = 0;
+  testState = testDone;
+}
+
 bool healthShallWeRunTest(void)
 {
+  if (testState != testDone) {
+    // Ignore duplicate or cross test-start requests while a test is active
+    startPropTest = false;
+    startBatTest = false;
+    return true;
+  }
 
   if (startPropTest != false) {
-    testState = configureAcc;
     startPropTest = false;
-  } else if (startBatTest != false) {
-    testState = testBattery;
     startBatTest = false;
+    if (!healthIsSafeState()) {
+      return false;
+    }
     tick = 0;
+    motorToTest = 0;
+    nrFailedTests = 0;
+    testState = configureAcc;
+  } else if (startBatTest != false) {
+    startBatTest = false;
+    if (!healthIsSafeState()) {
+      return false;
+    }
+    if (healthGetEffectiveBatTestRatio() == 0) {
+      batteryPass = 0;
+      batterySag = 0.0f;
+      DEBUG_PRINT("Battery test rejected: effective PWM ratio is 0\n");
+      return false;
+    }
+    tick = 0;
+    testState = testBattery;
   }
 
   return (testState != testDone);
@@ -166,13 +217,21 @@ void healthRunTests(sensorData_t *sensors)
 {
   const MotorHealthTestDef* healthTestSettings;
   int32_t sampleIndex;
-#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
-  bool dshotSent = false;
-#endif
+  uint16_t targetRatios[NBR_OF_MOTORS] = {0};
+  bool motorsStopped = false;
+
+  if (!healthIsSafeState())
+  {
+    healthAbortTest();
+    return;
+  }
 
   /* Propeller test */
   if (testState == configureAcc)
   {
+    tick = 0;
+    motorToTest = 0;
+    nrFailedTests = 0;
     motorPass = 0;
     sensorsSetAccMode(ACC_MODE_PROPTEST);
     testState = measureNoiseFloor;
@@ -183,15 +242,16 @@ void healthRunTests(sensorData_t *sensors)
     minSingleLoadedVoltage[MOTOR_M4] = minLoadedVoltage;
     // Make sure motors are stopped first.
     motorsStop();
-#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
-    dshotSent = true;
-#endif
+    motorsStopped = true;
   }
   if (testState == measureNoiseFloor)
   {
-    accX[tick] = sensors->acc.x;
-    accY[tick] = sensors->acc.y;
-    accZ[tick] = sensors->acc.z;
+    if (tick < PROPTEST_NBR_OF_VARIANCE_VALUES)
+    {
+      accX[tick] = sensors->acc.x;
+      accY[tick] = sensors->acc.y;
+      accZ[tick] = sensors->acc.z;
+    }
 
     if (++tick >= PROPTEST_NBR_OF_VARIANCE_VALUES)
     {
@@ -206,7 +266,7 @@ void healthRunTests(sensorData_t *sensors)
   }
   else if (testState == measureProp)
   {
-    healthTestSettings = motorsGetHealthTestSettings(motorToTest);
+    healthTestSettings = motorsGetHealthTestSettings((uint32_t)motorToTest);
 
     sampleIndex = ((int32_t) tick) - healthTestSettings->varianceMeasurementStartMsec;
     if (sampleIndex >= 0 && sampleIndex < PROPTEST_NBR_OF_VARIANCE_VALUES)
@@ -233,15 +293,12 @@ void healthRunTests(sensorData_t *sensors)
                    (double)(idleVoltage - minSingleLoadedVoltage[motorToTest]));
     }
 
-    if (tick == 1 && healthTestSettings->onPeriodMsec > 0)
+    if (tick >= 1 && tick < healthTestSettings->onPeriodMsec)
     {
-      motorsSetRatio(motorToTest, propTestPWMRatio > 0 ? propTestPWMRatio : healthTestSettings->onPeriodPWMRatioProp);
+      targetRatios[motorToTest] =
+          propTestPWMRatio > 0 ? propTestPWMRatio : healthTestSettings->onPeriodPWMRatioProp;
     }
-    else if (tick == healthTestSettings->onPeriodMsec)
-    {
-      motorsSetRatio(motorToTest, 0);
-    }
-    else if (tick >= healthTestSettings->onPeriodMsec + healthTestSettings->offPeriodMsec)
+    else if (tick >= (uint32_t)healthTestSettings->onPeriodMsec + healthTestSettings->offPeriodMsec)
     {
       tick = 0;
       motorToTest++;
@@ -257,31 +314,35 @@ void healthRunTests(sensorData_t *sensors)
   /* Experimental battery test, tick should count up each ms */
   else if (testState == testBattery)
   {
-    healthTestSettings = motorsGetHealthTestSettings(0);
+    const uint16_t batRatio = healthGetEffectiveBatTestRatio();
+    if (batRatio == 0)
+    {
+      batteryPass = 0;
+      batterySag = 0.0f;
+      healthAbortTest();
+      return;
+    }
 
     if (tick == 0)
     {
       batteryPass = 0;
       minLoadedVoltage = idleVoltage = pmGetBatteryVoltage();
     }
-    if (tick == 1)
-    {
-      motorsSetRatio(MOTOR_M1, batTestPWMRatio > 0 ? batTestPWMRatio : healthTestSettings->onPeriodPWMRatioBat);
-      motorsSetRatio(MOTOR_M2, batTestPWMRatio > 0 ? batTestPWMRatio : healthTestSettings->onPeriodPWMRatioBat);
-      motorsSetRatio(MOTOR_M3, batTestPWMRatio > 0 ? batTestPWMRatio : healthTestSettings->onPeriodPWMRatioBat);
-      motorsSetRatio(MOTOR_M4, batTestPWMRatio > 0 ? batTestPWMRatio : healthTestSettings->onPeriodPWMRatioBat);
-    }
     else if (tick < 50)
     {
-      if (pmGetBatteryVoltage() < minLoadedVoltage)
+      for (uint32_t i = 0; i < NBR_OF_MOTORS; i++)
+      {
+        targetRatios[i] = batRatio;
+      }
+      if (tick > 1 && pmGetBatteryVoltage() < minLoadedVoltage)
+      {
         minLoadedVoltage = pmGetBatteryVoltage();
+      }
     }
     else if (tick == 50)
     {
       motorsStop();
-#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
-      dshotSent = true;
-#endif
+      motorsStopped = true;
       testState = evaluateBatResult;
     }
     tick++;
@@ -347,16 +408,16 @@ void healthRunTests(sensorData_t *sensors)
     motorPass |= (1 << HEALTH_MOTOR_TEST_FINISHED_BIT);
   }
 
-#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
-  if (!dshotSent)
+  if (!motorsStopped)
   {
     for (uint32_t i = 0; i < NBR_OF_MOTORS; i++)
     {
-      motorsSetRatio(i, motorsGetRatio(i));
+      motorsSetRatio(i, targetRatios[i]);
     }
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT
     motorsBurstDshot();
-  }
 #endif
+  }
 }
 
 /**

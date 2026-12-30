@@ -370,6 +370,13 @@ static bool checkEmergencyStopWatchdog(const uint32_t tick) {
   return isOk;
 }
 
+bool supervisorIsEmergencyStopRequested(void) {
+  const uint32_t currentTick = xTaskGetTickCount();
+  return supervisorMem.paramEmergencyStop ||
+         crtpSupervisorIsEmergencyStopRequested() ||
+         !checkEmergencyStopWatchdog(currentTick);
+}
+
 static void postTransitionActions(SupervisorMem_t* this, const supervisorState_t previousState, const uint32_t currentTick) {
   const supervisorState_t newState = this->state;
 

@@ -409,7 +409,10 @@ static void stabilizerTask(void* param)
     sensorsAcquire(&sensorData);
 
     if (healthShallWeRunTest()) {
+      static const setpoint_t nullSetpoint;
+      supervisorUpdate(&sensorData, &nullSetpoint, stabilizerStep);
       healthRunTests(&sensorData);
+      stabilizerStep++;
     } else {
       updateStateEstimatorAndControllerTypes();
 
