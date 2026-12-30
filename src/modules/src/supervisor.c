@@ -210,7 +210,7 @@ static bool isRPMatArmingValid(SupervisorMem_t* this, const uint32_t currentTick
 
   for (int i = 0; i < NBR_OF_MOTORS; i++) {
     const uint16_t rpm = motorsGetRPM(i);
-    if (rpm < rpmCheckMin || rpm > rpmCheckMax) {
+    if (rpm == MOTORS_RPM_INVALID || rpm < rpmCheckMin || rpm > rpmCheckMax) {
       failingMask |= (1u << i);
     }
   }
@@ -221,6 +221,7 @@ static bool isRPMatArmingValid(SupervisorMem_t* this, const uint32_t currentTick
     return false;
   }
 
+  this->rpmAtArmingFailMask = 0;
   if (this->allMotorsInRangeStartTick == 0) {
     this->allMotorsInRangeStartTick = currentTick;
   }

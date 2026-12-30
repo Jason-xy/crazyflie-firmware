@@ -76,7 +76,7 @@ typedef enum {
   DSHOT_STATE_INPUT,
 } dshotState_t;
 
-static dshotState_t dshotState[NBR_OF_MOTORS] = {
+static volatile dshotState_t dshotState[NBR_OF_MOTORS] = {
   DSHOT_STATE_IDLE, DSHOT_STATE_IDLE, DSHOT_STATE_IDLE, DSHOT_STATE_IDLE
 };
 
@@ -540,6 +540,10 @@ static uint16_t dshotDecodeTelemetryPacket(const uint32_t *buffer, uint32_t gcrE
           len = 21 - bits;
       }
 
+      if (len <= 0 || (bits + len) > 21) {
+          return DSHOT_TELEMETRY_INVALID;
+      }
+
       value <<= len;
       value |= 1 << (len - 1);
       oldValue = buffer[i];
@@ -573,7 +577,11 @@ static uint16_t dshotDecodeTelemetryRPM(uint16_t valueGCR)
 {
   uint16_t period;
   uint16_t rpm;
-    
+
+  if (valueGCR == DSHOT_TELEMETRY_INVALID || valueGCR > 0x0fff) {
+    return DSHOT_RPM_INVALID;
+  }
+
   // eRPM range
   if (valueGCR == 0x0fff) {
     return 0;
@@ -657,6 +665,15 @@ static void motorsPrepareDshot(uint32_t id, uint16_t ratio)
  */
 void motorsBurstDshot()
 {
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT_BIDIRECTIONAL
+  // Invalidate telemetry for any motor whose previous receive cycle timed out
+  for (int i = 0; i < NBR_OF_MOTORS; i++) {
+    if (dshotState[i] != DSHOT_STATE_IDLE) {
+      dshotTelemetryPackets[i] = DSHOT_TELEMETRY_INVALID;
+      motorRPMs[i] = DSHOT_RPM_INVALID;
+    }
+  }
+#endif
 
   // Reset state
   dshotState[0] = DSHOT_STATE_OUTPUT;
@@ -920,6 +937,9 @@ static void motorsDshotTransferEnded(int id)
     if (gcrEdges > DSHOT_TELEMETRY_MIN_GCR_EDGES) {
       dshotTelemetryPackets[id] = dshotDecodeTelemetryPacket(dshotDmaInputBuffer[id], gcrEdges);
       motorRPMs[id] = dshotDecodeTelemetryRPM(dshotTelemetryPackets[id]);
+    } else {
+      dshotTelemetryPackets[id] = DSHOT_TELEMETRY_INVALID;
+      motorRPMs[id] = DSHOT_RPM_INVALID;
     }
   }
 #endif
