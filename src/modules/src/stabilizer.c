@@ -26,6 +26,7 @@
 #define DEBUG_MODULE "STAB"
 
 #include <math.h>
+#include <string.h>
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -60,6 +61,16 @@
 static bool isInit;
 
 static uint32_t inToOutLatency;
+
+#define STAB_HIST_BINS 40u
+#define STAB_HIST_FINE_BINS 32u
+
+NO_DMA_CCM_SAFE_ZERO_INIT static uint32_t stabHist[STAB_HIST_BINS];
+static uint32_t stabWinCount = 0; // Window sample count published as stab.loops
+static uint32_t stabIntMax = 0;
+static uint32_t stabIntP99 = 0;
+static uint8_t stabStatRst = 0;
+static bool stabFrozen = false;
 
 // State variables for the stabilizer
 static setpoint_t setpoint;
@@ -124,10 +135,86 @@ STATIC_MEM_TASK_ALLOC(rateSupervisorTask, RATE_SUPERVISOR_TASK_STACKSIZE);
 static void stabilizerTask(void* param);
 static void rateSupervisorTask(void* param);
 
+static uint32_t computeStabP99(void)
+{
+  if (stabWinCount == 0u) {
+    return 0u;
+  }
+  const uint32_t target = (uint32_t)(((uint64_t)stabWinCount * 99u + 99u) / 100u);
+  uint32_t acc = 0u;
+  uint32_t p99 = stabIntMax;
+  for (uint32_t i = 0u; i < STAB_HIST_BINS; i++) {
+    acc += stabHist[i];
+    if (acc >= target) {
+      if (i < STAB_HIST_FINE_BINS) {
+        p99 = (i + 1u) * 25u;
+      } else if (i < (STAB_HIST_BINS - 1u)) {
+        p99 = 800u + ((i - STAB_HIST_FINE_BINS + 1u) * 100u);
+      } else {
+        p99 = stabIntMax;
+      }
+      if (p99 > stabIntMax) {
+        p99 = stabIntMax;
+      }
+      break;
+    }
+  }
+  return p99;
+}
+
+static void updateStabilizerLatencyStats(const uint32_t intToOutRaw)
+{
+  // Compensate TIM7 PSC=84 (divides 84 MHz by 85) to true microseconds
+  const uint32_t intToOutUs = (uint32_t)(((uint64_t)intToOutRaw * 85ULL + 42ULL) / 84ULL);
+
+  const uint8_t cmd = stabStatRst;
+  if (cmd == 1u) {
+    memset(stabHist, 0, sizeof(stabHist));
+    stabWinCount = 0u;
+    stabIntMax = 0u;
+    stabIntP99 = 0u;
+    stabFrozen = false;
+    stabStatRst = 0u;
+  } else if (cmd == 2u) {
+    if (!stabFrozen) {
+      stabIntP99 = computeStabP99();
+      stabFrozen = true;
+    }
+    stabStatRst = 0u;
+    return;
+  } else if (cmd != 0u) {
+    stabStatRst = 0u;
+  }
+
+  if (stabFrozen) {
+    return;
+  }
+
+  stabWinCount++;
+  if (intToOutUs > stabIntMax) {
+    stabIntMax = intToOutUs;
+  }
+
+  uint32_t bin;
+  if (intToOutUs < 800u) {
+    bin = intToOutUs / 25u;
+  } else if (intToOutUs < 1500u) {
+    bin = STAB_HIST_FINE_BINS + ((intToOutUs - 800u) / 100u);
+  } else {
+    bin = STAB_HIST_BINS - 1u;
+  }
+  stabHist[bin]++;
+
+  if ((stabWinCount % 1000u) == 0u) {
+    stabIntP99 = computeStabP99();
+  }
+}
+
 static void calcSensorToOutputLatency(const sensorData_t *sensorData)
 {
   uint64_t outTimestamp = usecTimestamp();
   inToOutLatency = outTimestamp - sensorData->interruptTimestamp;
+  updateStabilizerLatencyStats(inToOutLatency);
 }
 
 static void compressState()
@@ -322,7 +409,10 @@ static void stabilizerTask(void* param)
     sensorsAcquire(&sensorData);
 
     if (healthShallWeRunTest()) {
+      static const setpoint_t nullSetpoint;
+      supervisorUpdate(&sensorData, &nullSetpoint, stabilizerStep);
       healthRunTests(&sensorData);
+      stabilizerStep++;
     } else {
       updateStateEstimatorAndControllerTypes();
 
@@ -331,6 +421,7 @@ static void stabilizerTask(void* param)
       // Critical for safety, be careful if you modify this code!
       const bool canFly = supervisorCanFly();
       crtpCommanderBlock(!canFly);
+      commanderBlock(!canFly);
 
       if (canFly && crtpCommanderHighLevelGetSetpoint(&tempSetpoint, &state, stabilizerStep)) {
         commanderSetSetpoint(&tempSetpoint, COMMANDER_PRIORITY_HIGHLEVEL);
@@ -914,3 +1005,13 @@ LOG_ADD(LOG_INT32, m3req, &motorThrustBatCompUncapped.motors.m3)
  */
 LOG_ADD(LOG_INT32, m4req, &motorThrustBatCompUncapped.motors.m4)
 LOG_GROUP_STOP(motor)
+
+PARAM_GROUP_START(stab)
+PARAM_ADD(PARAM_UINT8, statRst, &stabStatRst)
+PARAM_GROUP_STOP(stab)
+
+LOG_GROUP_START(stab)
+LOG_ADD(LOG_UINT32, loops, &stabWinCount)
+LOG_ADD(LOG_UINT32, intMax, &stabIntMax)
+LOG_ADD(LOG_UINT32, intP99, &stabIntP99)
+LOG_GROUP_STOP(stab)

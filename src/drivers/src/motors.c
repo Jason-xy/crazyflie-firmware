@@ -43,6 +43,7 @@
 
 #include "motors.h"
 #include "pm.h"
+#include "supervisor.h"
 #include "debug.h"
 #include "power_distribution.h"
 #include "nvicconf.h"
@@ -76,7 +77,7 @@ typedef enum {
   DSHOT_STATE_INPUT,
 } dshotState_t;
 
-static dshotState_t dshotState[NBR_OF_MOTORS] = {
+static volatile dshotState_t dshotState[NBR_OF_MOTORS] = {
   DSHOT_STATE_IDLE, DSHOT_STATE_IDLE, DSHOT_STATE_IDLE, DSHOT_STATE_IDLE
 };
 
@@ -540,6 +541,10 @@ static uint16_t dshotDecodeTelemetryPacket(const uint32_t *buffer, uint32_t gcrE
           len = 21 - bits;
       }
 
+      if (len <= 0 || (bits + len) > 21) {
+          return DSHOT_TELEMETRY_INVALID;
+      }
+
       value <<= len;
       value |= 1 << (len - 1);
       oldValue = buffer[i];
@@ -549,14 +554,20 @@ static uint16_t dshotDecodeTelemetryPacket(const uint32_t *buffer, uint32_t gcrE
       return DSHOT_TELEMETRY_INVALID;
   }
 
-  static const uint32_t decode[32] = {
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 0, 13, 14, 15,
-      0, 0, 2, 3, 0, 5, 6, 7, 0, 0, 8, 1, 0, 4, 12, 0 };
+  static const uint8_t decode[32] = {
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff,    9,   10,   11, 0xff,   13,   14,   15,
+      0xff, 0xff,    2,    3, 0xff,    5,    6,    7,
+      0xff,    0,    8,    1, 0xff,    4,   12, 0xff };
 
-  uint32_t decodedValue = decode[value & 0x1f];
-  decodedValue |= decode[(value >> 5) & 0x1f] << 4;
-  decodedValue |= decode[(value >> 10) & 0x1f] << 8;
-  decodedValue |= decode[(value >> 15) & 0x1f] << 12;
+  uint32_t decodedValue = 0;
+  for (uint32_t i = 0; i < 4; i++) {
+      const uint8_t nibble = decode[(value >> (i * 5)) & 0x1f];
+      if (nibble == 0xff) {
+          return DSHOT_TELEMETRY_INVALID;
+      }
+      decodedValue |= ((uint32_t)nibble) << (i * 4);
+  }
 
   uint32_t csum = decodedValue;
   csum = csum ^ (csum >> 8); // xor bytes
@@ -573,7 +584,11 @@ static uint16_t dshotDecodeTelemetryRPM(uint16_t valueGCR)
 {
   uint16_t period;
   uint16_t rpm;
-    
+
+  if (valueGCR == DSHOT_TELEMETRY_INVALID || valueGCR > 0x0fff) {
+    return DSHOT_RPM_INVALID;
+  }
+
   // eRPM range
   if (valueGCR == 0x0fff) {
     return 0;
@@ -657,6 +672,15 @@ static void motorsPrepareDshot(uint32_t id, uint16_t ratio)
  */
 void motorsBurstDshot()
 {
+#ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT_BIDIRECTIONAL
+  // Invalidate telemetry for any motor whose previous receive cycle timed out
+  for (int i = 0; i < NBR_OF_MOTORS; i++) {
+    if (dshotState[i] != DSHOT_STATE_IDLE) {
+      dshotTelemetryPackets[i] = DSHOT_TELEMETRY_INVALID;
+      motorRPMs[i] = DSHOT_RPM_INVALID;
+    }
+  }
+#endif
 
   // Reset state
   dshotState[0] = DSHOT_STATE_OUTPUT;
@@ -706,8 +730,12 @@ void motorsSetRatio(uint32_t id, uint16_t ithrust)
 
     uint16_t ratio = ithrust;
 
-    // Override ratio in case of motorSetEnable
-    if (motorSetEnable == 1)
+    // Emergency stop and locked states always override motorPowerSet
+    if (supervisorIsLocked() || supervisorIsEmergencyStopRequested())
+    {
+      ratio = 0;
+    }
+    else if (motorSetEnable == 1)
     {
       ratio = motorPowerSet[id];
     }
@@ -920,6 +948,9 @@ static void motorsDshotTransferEnded(int id)
     if (gcrEdges > DSHOT_TELEMETRY_MIN_GCR_EDGES) {
       dshotTelemetryPackets[id] = dshotDecodeTelemetryPacket(dshotDmaInputBuffer[id], gcrEdges);
       motorRPMs[id] = dshotDecodeTelemetryRPM(dshotTelemetryPackets[id]);
+    } else {
+      dshotTelemetryPackets[id] = DSHOT_TELEMETRY_INVALID;
+      motorRPMs[id] = DSHOT_RPM_INVALID;
     }
   }
 #endif

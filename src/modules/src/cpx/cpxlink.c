@@ -70,6 +70,9 @@ static int cpxlinkReceivePacket(CRTPPacket *p)
 {
   if (cpxInternalRouterReceiveCRTP(&cpxRx) == pdTRUE)
   {
+    if (cpxRx.dataLength < 1 || cpxRx.dataLength > (CRTP_MAX_DATA_SIZE + 1)) {
+      return -1;
+    }
 
     p->size = cpxRx.dataLength - 1;
     p->header = cpxRx.data[0];

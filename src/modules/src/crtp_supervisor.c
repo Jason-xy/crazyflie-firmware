@@ -157,8 +157,7 @@ static void handleSupervisorCommand(CRTPPacket* p)
 
         case CMD_ARM_SYSTEM:
         {
-            const bool doArm = data[0];
-            const bool success = supervisorRequestArming(doArm);
+            const bool success = (p->size >= 2) && supervisorRequestArming(data[0]);
 
             uint8_t resp[2];
             resp[0] = success;

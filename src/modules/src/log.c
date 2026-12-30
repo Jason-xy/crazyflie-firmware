@@ -158,6 +158,8 @@ static uint16_t logsCount = 0;
 static CRTPPacket p;
 
 static bool isInit = false;
+static uint16_t logTxDrop = 0;
+static uint32_t logSentCnt = 0;
 
 /* Log management functions */
 static int logAppendBlockV2(int id, struct ops_setting_v2 * settings, int len);
@@ -718,11 +720,16 @@ void logRunBlock(void * arg)
     // No need to block here, since logging is not guaranteed
     if (!crtpSendPacket(&pk))
     {
+      logTxDrop++;
       if (blk->droppedPackets++ % 100 == 0)
       {
         DEBUG_PRINT("WARNING: LOG packets drop detected (%lu packets lost)\n",
                     blk->droppedPackets);
       }
+    }
+    else
+    {
+      logSentCnt++;
     }
   }
 }
@@ -933,3 +940,8 @@ static acquisitionType_t acquisitionTypeFromLogType(uint8_t logType) {
 
   return acqType_memory;
 }
+
+LOG_GROUP_START(log)
+LOG_ADD(LOG_UINT16, txDrop, &logTxDrop)
+LOG_ADD(LOG_UINT32, sentCnt, &logSentCnt)
+LOG_GROUP_STOP(log)

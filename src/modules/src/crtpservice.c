@@ -34,6 +34,7 @@
 #include "crtp.h"
 #include "crtpservice.h"
 #include "static_mem.h"
+#include "log.h"
 #include "param.h"
 
 
@@ -46,6 +47,7 @@ typedef enum {
 
 static bool isInit=false;
 static uint16_t echoDelay=0;
+static uint32_t cpxLinkSinkRx=0;
 STATIC_MEM_TASK_ALLOC_STACK_NO_DMA_CCM_SAFE(crtpSrvTask, CRTP_SRV_TASK_STACKSIZE);
 
 static void crtpSrvTask(void*);
@@ -90,7 +92,7 @@ static void crtpSrvTask(void* prm)
         crtpSendPacketBlock(&p);
         break;
       case linkSink:
-        /* Ignore packet */
+        cpxLinkSinkRx++;
         break;
       default:
         break;
@@ -101,3 +103,7 @@ static void crtpSrvTask(void* prm)
 PARAM_GROUP_START(crtpsrv)
 PARAM_ADD(PARAM_UINT16, echoDelay, &echoDelay)
 PARAM_GROUP_STOP(crtpsrv)
+
+LOG_GROUP_START(cpx)
+LOG_ADD(LOG_UINT32, linkSinkRx, &cpxLinkSinkRx)
+LOG_GROUP_STOP(cpx)

@@ -34,8 +34,11 @@
 #include "static_mem.h"
 
 #include "console.h"
+#include "log.h"
 
-#define WORKER_QUEUE_LENGTH 5
+#define WORKER_QUEUE_LENGTH 16
+
+static uint16_t workerDropCnt = 0;
 
 struct worker_work {
   void (*function)(void*);
@@ -90,8 +93,14 @@ int workerSchedule(void (*function)(void*), void *arg)
 
   work.function = function;
   work.arg = arg;
-  if (xQueueSend(workerQueue, &work, 0) == pdFALSE)
+  if (xQueueSend(workerQueue, &work, 0) == pdFALSE) {
+    workerDropCnt++;
     return ENOMEM;
+  }
 
   return 0;
 }
+
+LOG_GROUP_START(worker)
+LOG_ADD(LOG_UINT16, dropCnt, &workerDropCnt)
+LOG_GROUP_STOP(worker)

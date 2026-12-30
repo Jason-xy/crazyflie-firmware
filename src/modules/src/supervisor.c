@@ -210,7 +210,7 @@ static bool isRPMatArmingValid(SupervisorMem_t* this, const uint32_t currentTick
 
   for (int i = 0; i < NBR_OF_MOTORS; i++) {
     const uint16_t rpm = motorsGetRPM(i);
-    if (rpm < rpmCheckMin || rpm > rpmCheckMax) {
+    if (rpm == MOTORS_RPM_INVALID || rpm < rpmCheckMin || rpm > rpmCheckMax) {
       failingMask |= (1u << i);
     }
   }
@@ -221,6 +221,7 @@ static bool isRPMatArmingValid(SupervisorMem_t* this, const uint32_t currentTick
     return false;
   }
 
+  this->rpmAtArmingFailMask = 0;
   if (this->allMotorsInRangeStartTick == 0) {
     this->allMotorsInRangeStartTick = currentTick;
   }
@@ -369,6 +370,13 @@ static bool checkEmergencyStopWatchdog(const uint32_t tick) {
   return isOk;
 }
 
+bool supervisorIsEmergencyStopRequested(void) {
+  const uint32_t currentTick = xTaskGetTickCount();
+  return supervisorMem.paramEmergencyStop ||
+         crtpSupervisorIsEmergencyStopRequested() ||
+         !checkEmergencyStopWatchdog(currentTick);
+}
+
 static void postTransitionActions(SupervisorMem_t* this, const supervisorState_t previousState, const uint32_t currentTick) {
   const supervisorState_t newState = this->state;
 
@@ -376,6 +384,7 @@ static void postTransitionActions(SupervisorMem_t* this, const supervisorState_t
     this->armingSpinupStartTick = currentTick;
     this->allMotorsInRangeStartTick = 0;
     this->motorsNotRespondingStartTick = 0;
+    this->latestThrustTick = 0;
 #ifdef CONFIG_MOTORS_ESC_PROTOCOL_DSHOT_BIDIRECTIONAL
     this->rpmAtArmingFailMask = 0;
     this->motorsNotRespondingMask = 0;
@@ -390,7 +399,12 @@ static void postTransitionActions(SupervisorMem_t* this, const supervisorState_t
     if (!AUTO_ARMING){
       DEBUG_PRINT("Ready to fly\n");
     }
+    this->latestThrustTick = 0;
     supervisorSetLatestArmingTime(this, currentTick);
+  }
+
+  if (newState == supervisorStateReset) {
+    this->latestThrustTick = 0;
   }
 
   if (newState == supervisorStateLanded) {
