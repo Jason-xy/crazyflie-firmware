@@ -28,9 +28,11 @@
 
 #include <stdbool.h>
 #include "FreeRTOS.h"
+#include "task.h"
 #include "timers.h"
 #include "debug.h"
 #include "cfassert.h"
+#include "log.h"
 #include "param.h"
 #include "static_mem.h"
 
@@ -54,6 +56,10 @@ static int taskTopIndex = 0;
 static uint32_t previousTotalRunTime = 0;
 
 static StaticTimer_t timerBuffer;
+static uint32_t prevIdleRunTime = 0;
+static uint32_t prevTotalRunTime = 0;
+static bool idleSampleValid = false;
+static uint16_t sysIdlePct = 0xFFFFu;
 
 void sysLoadInit() {
   ASSERT(!initialized);
@@ -84,6 +90,24 @@ static taskData_t* getPreviousTaskData(uint32_t xTaskNumber) {
 }
 
 static void timerHandler(xTimerHandle timer) {
+  uint32_t nowIdle = ulTaskGetIdleRunTimeCounter();
+  uint32_t nowTotal = (uint32_t)portGET_RUN_TIME_COUNTER_VALUE();
+
+  if (!idleSampleValid || nowTotal <= prevTotalRunTime || nowIdle < prevIdleRunTime) {
+    sysIdlePct = 0xFFFFu;
+    idleSampleValid = true;
+  } else {
+    uint32_t dTotal = nowTotal - prevTotalRunTime;
+    uint32_t dIdle = nowIdle - prevIdleRunTime;
+    if (dTotal == 0u || dIdle > dTotal) {
+      sysIdlePct = 0xFFFFu;
+    } else {
+      sysIdlePct = (uint16_t)(((uint64_t)dIdle * 10000ULL) / dTotal);
+    }
+  }
+  prevTotalRunTime = nowTotal;
+  prevIdleRunTime = nowIdle;
+
   if (triggerDump != 0) {
     uint32_t totalRunTime;
 
@@ -126,3 +150,7 @@ PARAM_GROUP_START(system)
 PARAM_ADD_CORE(PARAM_UINT8, taskDump, &triggerDump)
 
 PARAM_GROUP_STOP(system)
+
+LOG_GROUP_START(sys)
+LOG_ADD(LOG_UINT16, idlePct, &sysIdlePct)
+LOG_GROUP_STOP(sys)
