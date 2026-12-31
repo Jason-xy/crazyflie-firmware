@@ -1,5 +1,6 @@
 #include <string.h>
 
+#include "autoconf.h"
 #include "stabilizer_types.h"
 
 #include "attitude_controller.h"

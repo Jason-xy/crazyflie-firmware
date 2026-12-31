@@ -41,6 +41,7 @@
 
 #ifndef CONFIG_H_
 #define CONFIG_H_
+#include "autoconf.h"
 #include "nrf24l01.h"
 
 #include "trace.h"

@@ -28,6 +28,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "autoconf.h"
 #include "FreeRTOS.h"
 #include "task.h"
 

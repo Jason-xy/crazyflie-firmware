@@ -25,6 +25,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "autoconf.h"
 #include "FreeRTOS.h"
 #include "queue.h"
 #include "task.h"

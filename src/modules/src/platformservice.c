@@ -32,6 +32,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+#include "autoconf.h"
 #include "config.h"
 #include "crtp.h"
 #include "platformservice.h"
@@ -45,6 +46,7 @@
 #include "supervisor.h"
 #ifdef CONFIG_SYSID_BSYNC
 #include "sysid_bsync.h"
+_Static_assert(PLATFORM_SRV_TASK_PRI == 2, "PLATFORM_SRV_TASK_PRI must be 2 when CONFIG_SYSID_BSYNC is enabled");
 #endif
 
 #define DEBUG_MODULE "PLAT"

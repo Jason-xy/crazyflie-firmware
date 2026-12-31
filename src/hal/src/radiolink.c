@@ -33,6 +33,7 @@
 #include "semphr.h"
 #include "queue.h"
 
+#include "autoconf.h"
 #include "config.h"
 #include "radiolink.h"
 #include "syslink.h"
@@ -47,6 +48,7 @@
 
 #ifdef CONFIG_SYSID_BSYNC
 #define RADIOLINK_TX_QUEUE_SIZE (4)
+_Static_assert(RADIOLINK_TX_QUEUE_SIZE == 4, "RADIOLINK_TX_QUEUE_SIZE must be 4 when CONFIG_SYSID_BSYNC is enabled");
 #else
 #define RADIOLINK_TX_QUEUE_SIZE (1)
 #endif
