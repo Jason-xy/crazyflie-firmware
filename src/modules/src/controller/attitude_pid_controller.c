@@ -25,6 +25,7 @@
  */
 #include <stdbool.h>
 
+#include "autoconf.h"
 #include "stabilizer_types.h"
 
 #include "attitude_controller.h"
@@ -33,6 +34,9 @@
 #include "log.h"
 #include "commander.h"
 #include "platform_defaults.h"
+#ifdef CONFIG_SYSID_BSYNC
+#include "sysid_bsync.h"
+#endif
 
 
 static bool attFiltEnable = ATTITUDE_LPF_ENABLE;
@@ -167,7 +171,16 @@ void attitudeControllerCorrectAttitudePID(
 
   // Update PID for yaw axis
   pidSetDesired(&pidYaw, eulerYawDesired);
+#ifdef CONFIG_SYSID_BSYNC
+  const float savedYawKd = pidYaw.kd;
+  if (sysidBsyncShouldMuteYawKd()) {
+    pidYaw.kd = 0.0f;
+  }
   *yawRateDesired = pidUpdate(&pidYaw, eulerYawActual, true);
+  pidYaw.kd = savedYawKd;
+#else
+  *yawRateDesired = pidUpdate(&pidYaw, eulerYawActual, true);
+#endif
 }
 
 void attitudeControllerResetRollAttitudePID(float rollActual)

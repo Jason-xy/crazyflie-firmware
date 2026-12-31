@@ -32,6 +32,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+#include "autoconf.h"
 #include "config.h"
 #include "crtp.h"
 #include "platformservice.h"
@@ -43,6 +44,10 @@
 #include "ledseq.h"
 #include "worker.h"
 #include "supervisor.h"
+#ifdef CONFIG_SYSID_BSYNC
+#include "sysid_bsync.h"
+_Static_assert(PLATFORM_SRV_TASK_PRI == 2, "PLATFORM_SRV_TASK_PRI must be 2 when CONFIG_SYSID_BSYNC is enabled");
+#endif
 
 #define DEBUG_MODULE "PLAT"
 #include "debug.h"
@@ -80,6 +85,9 @@ void platformserviceInit(void)
     return;
 
   appchannelInit();
+#ifdef CONFIG_SYSID_BSYNC
+  sysidBsyncInit();
+#endif
 
   //Start the task
   STATIC_MEM_TASK_CREATE(platformSrvTask, platformSrvTask, PLATFORM_SRV_TASK_NAME, NULL, PLATFORM_SRV_TASK_PRI);
@@ -111,6 +119,12 @@ static void platformSrvTask(void* prm)
         versionCommandProcess(&p);
         break;
       case appChannel:
+#ifdef CONFIG_SYSID_BSYNC
+        if (p.size >= 2 && p.data[0] == SYSID_BSYNC_MAGIC) {
+          sysidBsyncHandleUplink(p.data, p.size);
+          break;
+        }
+#endif
         appchannelIncomingPacket(&p);
         break;
       default:

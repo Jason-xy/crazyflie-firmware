@@ -33,6 +33,7 @@
 #include "semphr.h"
 #include "queue.h"
 
+#include "autoconf.h"
 #include "config.h"
 #include "radiolink.h"
 #include "syslink.h"
@@ -45,7 +46,12 @@
 #include "static_mem.h"
 #include "cfassert.h"
 
+#ifdef CONFIG_SYSID_BSYNC
+#define RADIOLINK_TX_QUEUE_SIZE (4)
+_Static_assert(RADIOLINK_TX_QUEUE_SIZE == 4, "RADIOLINK_TX_QUEUE_SIZE must be 4 when CONFIG_SYSID_BSYNC is enabled");
+#else
 #define RADIOLINK_TX_QUEUE_SIZE (1)
+#endif
 #define RADIOLINK_CRTP_QUEUE_SIZE (5)
 #define RADIO_ACTIVITY_TIMEOUT_MS CONFIG_RADIO_ACTIVITY_TIMEOUT_MS
 

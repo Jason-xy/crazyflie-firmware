@@ -1,5 +1,6 @@
 #include <string.h>
 
+#include "autoconf.h"
 #include "stabilizer_types.h"
 
 #include "attitude_controller.h"
@@ -9,6 +10,9 @@
 #include "log.h"
 #include "param.h"
 #include "math3d.h"
+#ifdef CONFIG_SYSID_BSYNC
+#include "sysid_bsync.h"
+#endif
 
 #define ATTITUDE_UPDATE_DT    (float)(1.0f/ATTITUDE_RATE)
 
@@ -138,6 +142,10 @@ void controllerPid(control_t *control, const setpoint_t *setpoint,
       rateDesired.pitch = setpoint->attitudeRate.pitch;
     }
 
+#ifdef CONFIG_SYSID_BSYNC
+    sysidBsyncStepAndInject(stabilizerStep, setpoint, sensors, state, &rateDesired);
+#endif
+
     // TODO: Investigate possibility to subtract gyro drift.
     attitudeControllerCorrectRatePID(sensors->gyro.x, -sensors->gyro.y, sensors->gyro.z,
                              rateDesired.roll, rateDesired.pitch, rateDesired.yaw);
@@ -177,6 +185,12 @@ void controllerPid(control_t *control, const setpoint_t *setpoint,
     // Reset the calculated YAW angle for rate control
     attitudeDesired.yaw = state->attitude.yaw;
   }
+
+#ifdef CONFIG_SYSID_BSYNC
+  if (RATE_DO_EXECUTE(ATTITUDE_RATE, stabilizerStep)) {
+    sysidBsyncCaptureControl(control);
+  }
+#endif
 }
 
 /**
